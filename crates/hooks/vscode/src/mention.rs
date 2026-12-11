@@ -268,6 +268,26 @@ mod tests {
     }
 
     #[test]
+    fn a_label_that_contains_an_at_resolves_whole() {
+        // `creds@prod.env` is one label. Cut at the `@`, it would search for
+        // `creds` and miss the file the widget attached.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("deploy")).expect("mkdir deploy");
+        std::fs::write(dir.path().join("deploy/creds@prod.env"), "KEY=1").expect("write file");
+        let cwd = dir.path().to_string_lossy().into_owned();
+
+        let resolved = resolve_prompt_mentions("read @file:creds@prod.env ", &cwd, 1024);
+
+        assert_eq!(
+            resolved,
+            vec![(
+                dir.path().join("deploy/creds@prod.env"),
+                Some("KEY=1".to_owned())
+            )]
+        );
+    }
+
+    #[test]
     fn a_body_that_names_a_path_resolves_without_searching() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir(dir.path().join("src")).expect("mkdir");
