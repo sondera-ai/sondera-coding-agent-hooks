@@ -4,6 +4,7 @@
 use std::fmt;
 use std::str::FromStr;
 
+use rig::http_client::HeaderValue;
 use rig::providers::{
     anthropic::AnthropicConfig,
     cohere::CohereConfig,
@@ -231,10 +232,9 @@ impl Provider {
     ///
     /// # Errors
     ///
-    /// Returns [`ProviderError::MissingBaseUrl`] if a base URL is required but
-    /// absent, [`ProviderError::VertexClientBuild`] if the Vertex AI client
-    /// cannot be built (typically no project configured, or no Application
-    /// Default Credentials on the host).
+    /// Returns [`ProviderError::InvalidApiKey`] for a malformed credential
+    /// header, [`ProviderError::MissingBaseUrl`] for a missing Azure endpoint,
+    /// or [`ProviderError::VertexClientBuild`] if Vertex AI setup fails.
     ///
     /// # Panics
     ///
@@ -251,6 +251,14 @@ impl Provider {
             project,
             location,
         } = *config;
+
+        // Rig defers header validation until the first request. Reject malformed
+        // credentials at startup before they can disable every classification.
+        if !matches!(self, Self::Ollama | Self::VertexAi) {
+            HeaderValue::from_str(api_key).map_err(|_| ProviderError::InvalidApiKey {
+                provider: self.name(),
+            })?;
+        }
 
         // Apply an endpoint override without losing the provider's dialect.
         macro_rules! configured {
@@ -393,6 +401,15 @@ mod tests {
     #[test]
     fn default_is_ollama() {
         assert_eq!(Provider::default(), Provider::Ollama);
+    }
+
+    #[test]
+    fn rejects_malformed_api_key_at_construction() {
+        let config = ClientConfig::new("invalid\nkey");
+        assert!(matches!(
+            Provider::OpenAI.client(&config),
+            Err(ProviderError::InvalidApiKey { provider: "openai" })
+        ));
     }
 
     #[test]

@@ -35,6 +35,6 @@ mod provider;
 mod secret;
 
 pub use client::{Client, DynamicCompletionModel};
-pub use error::ProviderError;
+pub use error::{ExtractionError, ProviderError};
 pub use provider::{ClientConfig, Provider};
 pub use secret::Secret;

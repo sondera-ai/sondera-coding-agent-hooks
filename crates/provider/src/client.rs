@@ -3,8 +3,10 @@
 use std::fmt;
 
 use rig::{DynModel, operation::Completion, providers, schemars::JsonSchema};
-use rig_agent::{AgentBuilder, completion::StructuredOutputError, extractor::ExtractorBuilder};
+use rig_agent::{AgentBuilder, extractor::ExtractorBuilder};
 use serde::de::DeserializeOwned;
+
+use crate::ExtractionError;
 
 /// A completion model for a provider selected at runtime.
 pub type DynamicCompletionModel = DynModel<Completion>;
@@ -89,14 +91,14 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Returns the provider or decoding error if extraction fails.
+    /// Returns an [`ExtractionError`] without the model output or chat history.
     pub async fn extract<T>(
         &self,
         model: &str,
         temperature: f32,
         preamble: &str,
         prompt: impl Into<String>,
-    ) -> Result<T, Box<StructuredOutputError>>
+    ) -> Result<T, ExtractionError>
     where
         T: JsonSchema + DeserializeOwned + Send + Sync + 'static,
     {
