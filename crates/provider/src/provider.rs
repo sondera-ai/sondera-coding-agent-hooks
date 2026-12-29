@@ -9,10 +9,9 @@ use rig::providers::{
     anthropic::AnthropicConfig,
     cohere::CohereConfig,
     gemini::GeminiConfig,
-    huggingface, mira,
     ollama::OllamaConfig,
     openai::{OpenAIConfig, wire},
-    together, xai,
+    xai,
 };
 use serde::{Deserialize, Serialize};
 
@@ -313,15 +312,15 @@ impl Provider {
             Provider::DeepSeek => Client::DeepSeek(compatible(&wire::DEEPSEEK)),
             Provider::Gemini => Client::Gemini(configured!(GeminiConfig::new(api_key))),
             Provider::Groq => Client::Groq(compatible(&wire::GROQ)),
+            Provider::HuggingFace => Client::HuggingFace(compatible(&wire::HUGGINGFACE)),
             Provider::Hyperbolic => Client::Hyperbolic(compatible(&wire::HYPERBOLIC)),
+            Provider::Mira => Client::Mira(compatible(&wire::MIRA)),
             Provider::Moonshot => Client::Moonshot(compatible(&wire::MOONSHOT)),
             Provider::OpenAI => Client::OpenAI(compatible(&wire::OPENAI)),
             Provider::OpenRouter => Client::OpenRouter(compatible(&wire::OPENROUTER)),
             Provider::Perplexity => Client::Perplexity(compatible(&wire::PERPLEXITY)),
-            Provider::HuggingFace => Client::HuggingFace(huggingface::new(api_key)),
-            Provider::Mira => Client::Mira(mira::new(api_key)),
-            Provider::Together => Client::Together(together::new(api_key)),
-            Provider::Xai => Client::Xai(xai::new(api_key)),
+            Provider::Together => Client::Together(compatible(&wire::TOGETHER)),
+            Provider::Xai => Client::Xai(compatible(&xai::DIALECT)),
         };
 
         Ok(client)
@@ -439,6 +438,44 @@ mod tests {
         let model = client.completion_model_dyn("deepseek-chat");
         assert_eq!(model.name(), "deepseek");
         assert_eq!(model.id(), Some("deepseek-chat"));
+    }
+
+    #[test]
+    fn completion_requests_use_the_configured_base_url_or_provider_default() {
+        use rig::completion::CompletionRequest;
+        use rig::wire::{Mode, Wire};
+
+        let proxy = "https://proxy.example.com/inference";
+        for (provider, dialect, path) in [
+            (
+                Provider::HuggingFace,
+                wire::HUGGINGFACE,
+                "/v1/chat/completions",
+            ),
+            (Provider::Mira, wire::MIRA, "/v1/chat/completions"),
+            (Provider::Together, wire::TOGETHER, "/v1/chat/completions"),
+            (Provider::Xai, xai::DIALECT, "/v1/responses"),
+        ] {
+            for base_url in [None, Some(proxy)] {
+                let config = ClientConfig::new("key").maybe_base_url(base_url);
+                let client = match provider.client(&config).unwrap() {
+                    Client::HuggingFace(c)
+                    | Client::Mira(c)
+                    | Client::Together(c)
+                    | Client::Xai(c) => c,
+                    _ => panic!("unexpected client for {provider}"),
+                };
+                assert_eq!(client.config().dialect.name, dialect.name);
+                // Inspect the request without sending it to the proxy or provider.
+                let encoded = client
+                    .completion("test-model")
+                    .wire
+                    .encode(CompletionRequest::new("hello"), Mode::Unary)
+                    .unwrap();
+                let expected = format!("{}{path}", base_url.unwrap_or(dialect.base_url));
+                assert_eq!(encoded.request.uri().to_string(), expected, "{provider}");
+            }
+        }
     }
 
     // Actually building a Vertex client is not a unit test: it reads ambient
