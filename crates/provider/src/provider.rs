@@ -10,7 +10,7 @@ use rig::providers::{
     cohere::CohereConfig,
     gemini::GeminiConfig,
     ollama::OllamaConfig,
-    openai::{OpenAIConfig, wire},
+    openai::{OpenAIConfig, Route, wire},
     xai,
 };
 use serde::{Deserialize, Serialize};
@@ -271,8 +271,24 @@ impl Provider {
             }};
         }
 
-        let compatible =
-            |dialect: &wire::Dialect| configured!(OpenAIConfig::with_key(dialect, api_key));
+        let compatible = |dialect: &wire::Dialect| {
+            let mut config = OpenAIConfig::with_key(dialect, api_key);
+            if let Some(url) = base_url {
+                // Some dialects include /v1 in the request path, others expect
+                // it in the base URL. Keep the version in exactly one place.
+                let path = match config.completion_route() {
+                    Route::Chat => dialect.quirks.completion_path,
+                    Route::Responses => dialect.quirks.responses.path,
+                };
+                let url = match url.trim_end_matches('/').strip_suffix("/v1") {
+                    // A single-label host such as https://v1 is not a path segment.
+                    Some(base) if path.starts_with("/v1/") && !base.ends_with(":/") => base,
+                    _ => url,
+                };
+                config = config.with_base_url(url);
+            }
+            config.client()
+        };
         let client = match self {
             Provider::Anthropic => Client::Anthropic(configured!(AnthropicConfig::new(api_key))),
             Provider::Azure => {
@@ -438,6 +454,11 @@ mod tests {
         let model = client.completion_model_dyn("deepseek-chat");
         assert_eq!(model.name(), "deepseek");
         assert_eq!(model.id(), Some("deepseek-chat"));
+        // DeepSeek's request path has no version segment of its own.
+        let Client::DeepSeek(client) = client else {
+            panic!("expected a DeepSeek client");
+        };
+        assert_eq!(client.config().base_url, "https://example.com/v1");
     }
 
     #[test]
@@ -446,20 +467,25 @@ mod tests {
         use rig::wire::{Mode, Wire};
 
         let proxy = "https://proxy.example.com/inference";
+        let chat = "/v1/chat/completions";
         for (provider, dialect, path) in [
-            (
-                Provider::HuggingFace,
-                wire::HUGGINGFACE,
-                "/v1/chat/completions",
-            ),
-            (Provider::Mira, wire::MIRA, "/v1/chat/completions"),
-            (Provider::Together, wire::TOGETHER, "/v1/chat/completions"),
+            (Provider::HuggingFace, wire::HUGGINGFACE, chat),
+            (Provider::Hyperbolic, wire::HYPERBOLIC, chat),
+            (Provider::Mira, wire::MIRA, chat),
+            (Provider::Together, wire::TOGETHER, chat),
             (Provider::Xai, xai::DIALECT, "/v1/responses"),
         ] {
-            for base_url in [None, Some(proxy)] {
+            for (base_url, expected_base) in [
+                (None, dialect.base_url),
+                (Some(proxy), proxy),
+                (Some("https://proxy.example.com/inference/v1"), proxy),
+                (Some("https://proxy.example.com/inference/v1/"), proxy),
+                (Some("https://v1"), "https://v1"),
+            ] {
                 let config = ClientConfig::new("key").maybe_base_url(base_url);
                 let client = match provider.client(&config).unwrap() {
                     Client::HuggingFace(c)
+                    | Client::Hyperbolic(c)
                     | Client::Mira(c)
                     | Client::Together(c)
                     | Client::Xai(c) => c,
@@ -472,7 +498,7 @@ mod tests {
                     .wire
                     .encode(CompletionRequest::new("hello"), Mode::Unary)
                     .unwrap();
-                let expected = format!("{}{path}", base_url.unwrap_or(dialect.base_url));
+                let expected = format!("{expected_base}{path}");
                 assert_eq!(encoded.request.uri().to_string(), expected, "{provider}");
             }
         }
