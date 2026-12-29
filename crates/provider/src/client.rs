@@ -1,100 +1,116 @@
-//! The provider-agnostic [`Client`] enum and the adapter that lets it drive
-//! rig's completion, agent, and extractor pipelines.
+//! Runtime dispatch for Rig completion models, agents, and typed extraction.
 
 use std::fmt;
 
-use rig::client::CompletionClient;
-use rig::completion::{
-    self, CompletionError, CompletionRequest, CompletionResponse, GetTokenUsage, Usage,
-};
-use rig::providers;
-use rig::streaming::StreamingCompletionResponse;
-use serde::{Deserialize, Serialize};
+use rig::{DynModel, operation::Completion, providers, schemars::JsonSchema};
+use rig_agent::{AgentBuilder, completion::StructuredOutputError, extractor::ExtractorBuilder};
+use serde::de::DeserializeOwned;
 
-use crate::model::DynCompletionModel;
+/// A completion model for a provider selected at runtime.
+pub type DynamicCompletionModel = DynModel<Completion>;
 
 /// A constructed LLM provider client.
 ///
 /// Exactly one variant is populated, chosen at runtime by
 /// [`Provider::client`](crate::Provider::client). Because the variants wrap
-/// distinct rig client types, use [`Client::completion_model_dyn`] (or the
-/// [`CompletionClient`] implementation) to obtain a uniform completion model.
+/// distinct Rig client types, use [`Client::completion_model_dyn`] to obtain
+/// a uniform completion model.
 #[derive(Clone)]
 #[non_exhaustive]
 pub enum Client {
     /// Anthropic client.
-    Anthropic(providers::anthropic::Client),
+    Anthropic(providers::anthropic::Anthropic),
     /// Azure OpenAI client.
-    Azure(providers::azure::Client),
+    Azure(providers::openai::OpenAI),
     /// Cohere client.
-    Cohere(providers::cohere::Client),
+    Cohere(providers::cohere::Cohere),
     /// DeepSeek client.
-    DeepSeek(providers::deepseek::Client),
+    DeepSeek(providers::openai::OpenAI),
     /// Google Gemini client.
-    Gemini(providers::gemini::Client),
+    Gemini(providers::gemini::Gemini),
     /// Groq client.
-    Groq(providers::groq::Client),
+    Groq(providers::openai::OpenAI),
     /// HuggingFace client.
-    HuggingFace(providers::huggingface::Client),
+    HuggingFace(providers::openai::OpenAI),
     /// Hyperbolic client.
-    Hyperbolic(providers::hyperbolic::Client),
+    Hyperbolic(providers::openai::OpenAI),
     /// Mira client.
-    Mira(providers::mira::Client),
+    Mira(providers::openai::OpenAI),
     /// Moonshot client.
-    Moonshot(providers::moonshot::Client),
+    Moonshot(providers::openai::OpenAI),
     /// OpenAI client.
-    OpenAI(providers::openai::Client),
+    OpenAI(providers::openai::OpenAI),
     /// OpenRouter client.
-    OpenRouter(providers::openrouter::Client),
+    OpenRouter(providers::openai::OpenAI),
     /// Ollama client (local models).
-    Ollama(providers::ollama::Client),
+    Ollama(providers::ollama::Ollama),
     /// Perplexity client.
-    Perplexity(providers::perplexity::Client),
+    Perplexity(providers::openai::OpenAI),
     /// TogetherAI client.
-    Together(providers::together::Client),
+    Together(providers::openai::OpenAI),
     /// Google Cloud Vertex AI client.
-    VertexAi(rig_vertexai::Client),
+    VertexAi(rig_vertexai::VertexAi),
     /// xAI client.
-    Xai(providers::xai::Client),
+    Xai(providers::openai::OpenAI),
 }
 
 impl Client {
-    /// Build a completion model for `model`, erased behind a trait object so the
-    /// return type is uniform across every provider variant.
-    pub fn completion_model_dyn(&self, model: &str) -> Box<dyn DynCompletionModel> {
-        macro_rules! dispatch {
-            ($($variant:ident),* $(,)?) => {
-                match self {
-                    $( Client::$variant(client) => Box::new(client.completion_model(model)), )*
-                }
-            };
+    /// Build a completion model for the selected provider.
+    pub fn completion_model_dyn(&self, model: &str) -> DynamicCompletionModel {
+        match self {
+            // Keep the native /api/chat and /v2/chat endpoints. Rig's default
+            // completion method now uses OpenAI-compatible endpoints for both.
+            Self::Ollama(client) => client.native_completion(model).erase(),
+            Self::Cohere(client) => client.native_completion(model).erase(),
+            Self::Anthropic(client) => client.completion(model).erase(),
+            Self::Gemini(client) => client.completion(model).erase(),
+            Self::VertexAi(client) => client.completion(model).erase(),
+            Self::Azure(client)
+            | Self::DeepSeek(client)
+            | Self::Groq(client)
+            | Self::HuggingFace(client)
+            | Self::Hyperbolic(client)
+            | Self::Mira(client)
+            | Self::Moonshot(client)
+            | Self::OpenAI(client)
+            | Self::OpenRouter(client)
+            | Self::Perplexity(client)
+            | Self::Together(client)
+            | Self::Xai(client) => client.completion(model).erase(),
         }
-        dispatch!(
-            Anthropic,
-            Azure,
-            Cohere,
-            DeepSeek,
-            Gemini,
-            Groq,
-            HuggingFace,
-            Hyperbolic,
-            Mira,
-            Moonshot,
-            OpenAI,
-            OpenRouter,
-            Ollama,
-            Perplexity,
-            Together,
-            VertexAi,
-            Xai,
-        )
+    }
+
+    /// Build an agent for the selected provider and model.
+    pub fn agent(&self, model: &str) -> AgentBuilder {
+        AgentBuilder::new(self.completion_model_dyn(model))
+    }
+
+    /// Extract a value matching `T`'s schema using Rig's structured output tool.
+    ///
+    /// # Errors
+    ///
+    /// Returns the provider or decoding error if extraction fails.
+    pub async fn extract<T>(
+        &self,
+        model: &str,
+        temperature: f32,
+        preamble: &str,
+        prompt: impl Into<String>,
+    ) -> Result<T, Box<StructuredOutputError>>
+    where
+        T: JsonSchema + DeserializeOwned + Send + Sync + 'static,
+    {
+        let agent = self.agent(model).temperature(f64::from(temperature));
+        let extractor = ExtractorBuilder::<T>::from_agent_builder(agent)
+            .append_preamble(preamble)
+            .build();
+        Ok(extractor.extract(prompt.into()).await?.output)
     }
 }
 
 impl fmt::Debug for Client {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // The wrapped rig provider clients do not uniformly implement `Debug`,
-        // so identify the client by its provider variant.
+        // Only print the provider variant. The client holds credentials.
         macro_rules! variant_name {
             ($($variant:ident),* $(,)?) => {
                 match self { $( Client::$variant(_) => stringify!($variant), )* }
@@ -121,75 +137,4 @@ impl fmt::Debug for Client {
         );
         f.debug_tuple("Client").field(&variant).finish()
     }
-}
-
-/// The streaming response type of [`DynamicCompletionModel`], which never
-/// produces one.
-///
-/// rig requires `CompletionModel::StreamingResponse` to be a concrete,
-/// serializable type carrying token usage even for a model that does not
-/// stream. Since `DynamicCompletionModel::stream` always fails, no value of
-/// this type is ever constructed; it exists to satisfy the bound and to say so
-/// in the type name. (rig-core supplied a `FinalCompletionResponse` for this
-/// through 0.35; 0.41 dropped it.)
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-#[non_exhaustive]
-pub struct NoStreamingResponse {
-    /// Always absent — retained so the shape matches a real usage report.
-    pub usage: Option<Usage>,
-}
-
-impl GetTokenUsage for NoStreamingResponse {
-    fn token_usage(&self) -> Usage {
-        self.usage.unwrap_or_default()
-    }
-}
-
-/// Adapter implementing rig's [`completion::CompletionModel`] on top of the
-/// dynamic [`Client`].
-///
-/// This is the associated model type of the [`CompletionClient`] implementation
-/// for [`Client`], which is what allows `client.agent(..)` and
-/// `client.extractor::<T>(..)` to work against a runtime-selected provider. Raw
-/// and streaming responses are erased: only unary completion is supported.
-#[derive(Clone, Debug)]
-pub struct DynamicCompletionModel {
-    client: Client,
-    model: String,
-}
-
-impl completion::CompletionModel for DynamicCompletionModel {
-    type Response = ();
-    type StreamingResponse = NoStreamingResponse;
-    type Client = Client;
-
-    fn make(client: &Self::Client, model: impl Into<String>) -> Self {
-        Self {
-            client: client.clone(),
-            model: model.into(),
-        }
-    }
-
-    async fn completion(
-        &self,
-        request: CompletionRequest,
-    ) -> Result<CompletionResponse<Self::Response>, CompletionError> {
-        self.client
-            .completion_model_dyn(&self.model)
-            .completion(request)
-            .await
-    }
-
-    async fn stream(
-        &self,
-        _request: CompletionRequest,
-    ) -> Result<StreamingCompletionResponse<Self::StreamingResponse>, CompletionError> {
-        Err(CompletionError::ResponseError(
-            "streaming is not supported by the dynamic provider adapter".to_string(),
-        ))
-    }
-}
-
-impl CompletionClient for Client {
-    type CompletionModel = DynamicCompletionModel;
 }

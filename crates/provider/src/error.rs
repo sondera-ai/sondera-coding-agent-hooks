@@ -18,23 +18,10 @@ pub enum ProviderError {
         provider: &'static str,
     },
 
-    /// The underlying rig client could not be constructed (e.g. an invalid
-    /// endpoint or header).
-    #[error("failed to build `{provider}` client: {source}")]
-    ClientBuild {
-        /// Canonical name of the provider whose client failed to build.
-        provider: &'static str,
-        /// The underlying rig HTTP client error.
-        #[source]
-        source: rig::http_client::Error,
-    },
-
     /// The Vertex AI client could not be constructed.
     ///
-    /// Separate from [`ProviderError::ClientBuild`] because Vertex AI is not a
-    /// rig-core provider and fails for reasons the HTTP-level error cannot
-    /// express: no Google Cloud project configured, or no Application Default
-    /// Credentials resolvable on the host.
+    /// This can happen when no Google Cloud project is configured or
+    /// Application Default Credentials cannot be resolved on the host.
     #[error("failed to build `vertexai` client: {source}")]
     VertexClientBuild {
         /// The underlying `rig-vertexai` failure.

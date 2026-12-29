@@ -20,8 +20,7 @@
 
 mod label;
 
-use serde_json::json;
-use sondera_provider::{AgentClientExt, Client, ClientConfig};
+use sondera_provider::{Client, ClientConfig};
 use std::path::Path;
 use std::time::Duration;
 use thiserror::Error;
@@ -298,18 +297,14 @@ impl DataModel {
         let system_prompt = label.render();
         let user_prompt = label.render_user_message(content);
 
-        // The provider client's Extractor drives the model through a `submit`
-        // tool constrained by the `SensitivityModelResult` JSON schema, returning
-        // the typed value directly. The Harmony system prompt becomes the
-        // extractor preamble and temperature is forwarded as a request parameter.
-        let extractor = self
-            .client
-            .extractor::<SensitivityModelResult>(&self.config.model)
-            .preamble(&system_prompt)
-            .additional_params(json!({ "temperature": self.config.temperature }))
-            .build();
+        let extraction = self.client.extract(
+            &self.config.model,
+            self.config.temperature,
+            &system_prompt,
+            user_prompt,
+        );
 
-        tokio::time::timeout(timeout, extractor.extract(user_prompt))
+        tokio::time::timeout(timeout, extraction)
             .await
             .map_err(|_| {
                 DataClassificationError::Inference(format!(
