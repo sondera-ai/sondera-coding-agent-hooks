@@ -55,6 +55,20 @@ fn is_boundary(ch: char) -> bool {
 /// de-duplication are left to the caller, which has the filesystem context
 /// needed to tell a file mention from a directory or an MCP `@server:resource`
 /// mention.
+///
+/// A path can itself contain an `@` (`node_modules/@types/x.d.ts`,
+/// `creds@prod.env`). When a body stops at an `@` that does not begin a
+/// mention, the whole token up to the next whitespace follows it as a second
+/// body, so the caller can resolve either one:
+///
+/// ```
+/// use sondera_hooks::mention::extract_mentions;
+///
+/// assert_eq!(
+///     extract_mentions("read @creds@prod.env"),
+///     ["creds", "creds@prod.env"]
+/// );
+/// ```
 #[must_use]
 pub fn extract_mentions(text: &str) -> Vec<&str> {
     let mut bodies = Vec::new();
@@ -74,6 +88,13 @@ pub fn extract_mentions(text: &str) -> Vec<&str> {
             }
             if end > start {
                 bodies.push(&text[start..end]);
+                // CONTEXT: the short body alone names no file when the path
+                // holds an `@`, and the mention would go unadjudicated. The
+                // short body stays first so nothing recognized before is lost.
+                let whole = whole_token_end(text, end);
+                if whole > end {
+                    bodies.push(&text[start..whole]);
+                }
             } else {
                 // The `@` consumed no body; it is the char preceding whatever
                 // comes next.
@@ -84,6 +105,22 @@ pub fn extract_mentions(text: &str) -> Vec<&str> {
         }
     }
     bodies
+}
+
+/// End of the token that continues a body ending at byte `from`: the offset of
+/// the next whitespace, or of the next `@` that begins a mention of its own.
+/// Returns `from` when the body does not continue.
+fn whole_token_end(text: &str, from: usize) -> usize {
+    let mut end = from;
+    let mut last = text[..from].chars().next_back();
+    for (offset, ch) in text[from..].char_indices() {
+        if ch.is_whitespace() || (ch == '@' && last.is_none_or(is_boundary)) {
+            break;
+        }
+        end = from + offset + ch.len_utf8();
+        last = Some(ch);
+    }
+    end
 }
 
 /// Resolve every `@`-mention in `prompt` to a distinct existing local file and
@@ -250,6 +287,44 @@ mod tests {
     }
 
     #[test]
+    fn extract_mentions_adds_the_whole_token_when_a_path_contains_an_at() {
+        // The short body comes first, unchanged; the whole token follows it.
+        assert_eq!(
+            extract_mentions("read @node_modules/@types/node/index.d.ts please"),
+            vec!["node_modules/", "node_modules/@types/node/index.d.ts"]
+        );
+        assert_eq!(
+            extract_mentions("see @creds@prod.env."),
+            vec!["creds", "creds@prod.env."]
+        );
+        assert_eq!(extract_mentions("@a.rs@"), vec!["a.rs", "a.rs@"]);
+        // Multi-byte neighbors slice on character boundaries.
+        assert_eq!(extract_mentions("@é@ü"), vec!["é", "é@ü"]);
+    }
+
+    #[test]
+    fn extract_mentions_ends_the_whole_token_where_the_next_mention_begins() {
+        // The `@` after `,` begins `b.rs`, so the whole token stops before it.
+        assert_eq!(
+            extract_mentions("@pkg/@scope/a.rs,@b.rs"),
+            vec!["pkg/", "pkg/@scope/a.rs,", "b.rs"]
+        );
+        // A body that ends at a boundary has no continuation to add.
+        assert_eq!(extract_mentions("@a.rs,@b.rs"), vec!["a.rs,", "b.rs"]);
+    }
+
+    #[test]
+    fn extract_mentions_skips_an_at_with_no_body() {
+        assert!(extract_mentions("ping @ now").is_empty());
+        assert!(extract_mentions("@").is_empty());
+        // A bare `@` takes no body; the space after it still lets the next
+        // `@` begin a mention.
+        assert_eq!(extract_mentions("@ @a.rs"), vec!["a.rs"]);
+        // A unified-diff hunk header is not a mention.
+        assert!(extract_mentions("@@ -1,3 +1,4 @@").is_empty());
+    }
+
+    #[test]
     fn extract_mentions_ignores_embedded_at_like_emails() {
         assert!(extract_mentions("mail me at user@host.com now").is_empty());
         assert!(extract_mentions("no refs here").is_empty());
@@ -328,6 +403,55 @@ mod tests {
         assert_eq!(resolve_file(&cwd, "subdir"), None);
         assert_eq!(resolve_file(&cwd, "missing.rs"), None);
         assert_eq!(resolve_file(&cwd, "github:repos/o/r"), None);
+    }
+
+    #[test]
+    fn resolve_mentioned_files_resolves_paths_that_contain_an_at() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("node_modules/@types")).expect("mkdir");
+        std::fs::write(dir.path().join("node_modules/@types/a.d.ts"), "declare a")
+            .expect("write a");
+        std::fs::write(dir.path().join("creds@prod.env"), "KEY=1").expect("write creds");
+        let cwd = dir.path().to_string_lossy().into_owned();
+
+        let resolved = resolve_mentioned_files(
+            "read @node_modules/@types/a.d.ts and @creds@prod.env.",
+            &cwd,
+            1024,
+        );
+
+        assert_eq!(
+            resolved,
+            vec![
+                (
+                    Path::new(&cwd).join("node_modules/@types/a.d.ts"),
+                    Some("declare a".to_owned())
+                ),
+                (
+                    Path::new(&cwd).join("creds@prod.env"),
+                    Some("KEY=1".to_owned())
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_mentioned_files_still_resolves_a_file_followed_by_an_at() {
+        // `a.rs@HEAD` names no file, so the short body is what resolves.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.rs"), "fn a() {}").expect("write a");
+        std::fs::write(dir.path().join("b.rs"), "fn b() {}").expect("write b");
+        let cwd = dir.path().to_string_lossy().into_owned();
+
+        let resolved = resolve_mentioned_files("diff @a.rs@HEAD then @b.rs.@a.rs", &cwd, 1024);
+
+        assert_eq!(
+            resolved,
+            vec![
+                (Path::new(&cwd).join("a.rs"), Some("fn a() {}".to_owned())),
+                (Path::new(&cwd).join("b.rs"), Some("fn b() {}".to_owned())),
+            ]
+        );
     }
 
     #[test]
