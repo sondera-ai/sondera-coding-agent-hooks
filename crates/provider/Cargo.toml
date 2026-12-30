@@ -8,20 +8,11 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
-rig = { package = "rig-core", version = "0.41" }
-# The agent/extractor builders left rig-core for this crate in 0.36+; both
-# are part of the shared provider surface exposed to downstream applications.
-rig-agent = "0.41"
-# Vertex AI is not one of rig-core's built-in providers: it authenticates with
-# Google Application Default Credentials rather than a bearer key, so it ships
-# as a separate crate. Its version tracks rig-core's exactly.
-rig-vertexai = "0.41"
-async-trait = "0.1"
+# Keep Rig's model, agent, and Vertex AI types on the same release line.
+rig = { package = "rig-core", version = "0.47.2", features = ["reqwest"] }
+rig-agent = "0.47.2"
+rig-vertexai = "0.47.2"
 thiserror = { workspace = true }
-# Not optional: rig's `CompletionModel::StreamingResponse` is bound by
-# `Serialize + DeserializeOwned`, so `DynamicCompletionModel` cannot name its
-# associated type without serde. The `Provider` derives that used to sit behind
-# a `serde` feature are unconditional for the same reason.
 serde = { workspace = true }
 
 [dev-dependencies]

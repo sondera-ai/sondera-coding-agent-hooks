@@ -8,8 +8,8 @@ use std::future::Future;
 use std::pin::Pin;
 
 use schemars::JsonSchema;
-use serde::{Serialize, de::DeserializeOwned};
-use sondera_provider::{AgentClientExt, Client, ClientConfig};
+use serde::de::DeserializeOwned;
+use sondera_provider::{Client, ClientConfig};
 use sondera_types::{
     Control, Event, EventScanResult, Observation, PromptRole, TrajectoryEvent, TranscriptDigest,
     TranscriptScanResult,
@@ -122,7 +122,7 @@ impl TrajectoryScanner {
     /// # Errors
     ///
     /// [`ScannerError::ClientBuild`] if the provider client cannot be built —
-    /// an unreachable endpoint, a missing Google Cloud project, or
+    /// a missing Azure endpoint, a missing Google Cloud project, or
     /// unresolvable Application Default Credentials.
     pub fn new(config: ScannerConfig) -> Result<Self, ScannerError> {
         let client = config.provider.client(
@@ -282,22 +282,19 @@ impl TrajectoryScanner {
     /// what it also returns gets every failure reported twice.
     async fn extract<T>(&self, preamble: &str, user_prompt: &str) -> Result<T, ScannerError>
     where
-        T: JsonSchema + DeserializeOwned + Serialize + Send + Sync + 'static,
+        T: JsonSchema + DeserializeOwned + Send + Sync + 'static,
     {
-        let extractor = self
-            .client
-            .extractor::<T>(&self.config.model)
-            .preamble(preamble)
-            .additional_params(serde_json::json!({ "temperature": self.config.temperature }))
-            .build();
+        let extraction = self.client.extract(
+            &self.config.model,
+            self.config.temperature,
+            preamble,
+            user_prompt,
+        );
 
-        tokio::time::timeout(
-            self.config.timeout,
-            extractor.extract(user_prompt.to_string()),
-        )
-        .await
-        .map_err(|_| ScannerError::Timeout)?
-        .map_err(|error| ScannerError::Extraction(error.to_string()))
+        tokio::time::timeout(self.config.timeout, extraction)
+            .await
+            .map_err(|_| ScannerError::Timeout)?
+            .map_err(|error| ScannerError::Extraction(error.to_string()))
     }
 }
 

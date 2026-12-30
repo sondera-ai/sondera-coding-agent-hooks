@@ -13,8 +13,7 @@ mod policy;
 
 use schemars::JsonSchema as JsonSchemaDerive;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
-use sondera_provider::{AgentClientExt, Client, ClientConfig};
+use sondera_provider::{Client, ClientConfig};
 use std::path::Path;
 use std::time::Duration;
 use strum_macros::{Display, EnumString};
@@ -394,18 +393,14 @@ impl PolicyModel {
         let system_prompt = policy.render();
         let user_prompt = policy.render_user_message(content);
 
-        // The provider client's Extractor drives the model through a `submit`
-        // tool constrained by the `PolicyModelResult` JSON schema, returning the
-        // typed value directly. The Harmony system prompt becomes the extractor
-        // preamble and temperature is forwarded as a request parameter.
-        let extractor = self
-            .client
-            .extractor::<PolicyModelResult>(&self.config.model)
-            .preamble(&system_prompt)
-            .additional_params(json!({ "temperature": self.config.temperature }))
-            .build();
+        let extraction = self.client.extract(
+            &self.config.model,
+            self.config.temperature,
+            &system_prompt,
+            user_prompt,
+        );
 
-        tokio::time::timeout(timeout, extractor.extract(user_prompt))
+        tokio::time::timeout(timeout, extraction)
             .await
             .map_err(|_| PolicyError::Timeout)?
             .map_err(|e| PolicyError::Inference(e.to_string()))

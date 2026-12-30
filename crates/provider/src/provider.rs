@@ -4,9 +4,16 @@
 use std::fmt;
 use std::str::FromStr;
 
-use rig::client::Nothing;
-use rig::providers::azure::AzureOpenAIAuth;
-
+use rig::http_client::HeaderValue;
+use rig::providers::{
+    anthropic::AnthropicConfig,
+    cohere::CohereConfig,
+    gemini::GeminiConfig,
+    huggingface, mira,
+    ollama::OllamaConfig,
+    openai::{OpenAIConfig, wire},
+    together, xai,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::client::Client;
@@ -225,11 +232,9 @@ impl Provider {
     ///
     /// # Errors
     ///
-    /// Returns [`ProviderError::MissingBaseUrl`] if a base URL is required but
-    /// absent, [`ProviderError::VertexClientBuild`] if the Vertex AI client
-    /// cannot be built (typically no project configured, or no Application
-    /// Default Credentials on the host), or [`ProviderError::ClientBuild`] if
-    /// any other provider's rig client cannot be constructed.
+    /// Returns [`ProviderError::InvalidApiKey`] for a malformed credential
+    /// header, [`ProviderError::MissingBaseUrl`] for a missing Azure endpoint,
+    /// or [`ProviderError::VertexClientBuild`] if Vertex AI setup fails.
     ///
     /// # Panics
     ///
@@ -247,76 +252,43 @@ impl Provider {
             location,
         } = *config;
 
-        // Providers whose client is built with `new(api_key)`, or with the
-        // builder when a custom base URL is supplied.
-        macro_rules! keyed_with_optional_base_url {
-            ($variant:ident, $module:path) => {{
-                use $module as provider;
-                let built = match base_url {
-                    Some(url) => provider::Client::builder()
-                        .api_key(api_key)
-                        .base_url(url)
-                        .build(),
-                    None => provider::Client::new(api_key),
-                };
-                Client::$variant(built.map_err(|source| ProviderError::ClientBuild {
-                    provider: self.name(),
-                    source,
-                })?)
+        // Rig defers header validation until the first request. Reject malformed
+        // credentials at startup before they can disable every classification.
+        if !matches!(self, Self::Ollama | Self::VertexAi) {
+            HeaderValue::from_str(api_key).map_err(|_| ProviderError::InvalidApiKey {
+                provider: self.name(),
+            })?;
+        }
+
+        // Apply an endpoint override without losing the provider's dialect.
+        macro_rules! configured {
+            ($config:expr) => {{
+                let config = $config;
+                match base_url {
+                    Some(url) => config.with_base_url(url),
+                    None => config,
+                }
+                .client()
             }};
         }
 
-        // Providers that only support `new(api_key)` (no custom base URL yet).
-        macro_rules! keyed {
-            ($variant:ident, $module:path) => {{
-                use $module as provider;
-                Client::$variant(provider::Client::new(api_key).map_err(|source| {
-                    ProviderError::ClientBuild {
-                        provider: self.name(),
-                        source,
-                    }
-                })?)
-            }};
-        }
-
+        let compatible =
+            |dialect: &wire::Dialect| configured!(OpenAIConfig::with_key(dialect, api_key));
         let client = match self {
-            Provider::Anthropic => {
-                let builder = rig::providers::anthropic::Client::builder().api_key(api_key);
-                let built = match base_url {
-                    Some(url) => builder.base_url(url).build(),
-                    None => builder.build(),
-                };
-                Client::Anthropic(built.map_err(|source| ProviderError::ClientBuild {
-                    provider: self.name(),
-                    source,
-                })?)
-            }
+            Provider::Anthropic => Client::Anthropic(configured!(AnthropicConfig::new(api_key))),
             Provider::Azure => {
                 let url = base_url.ok_or(ProviderError::MissingBaseUrl {
                     provider: self.name(),
                 })?;
-                let built = rig::providers::azure::Client::builder()
-                    .api_key(AzureOpenAIAuth::Token(api_key.to_string()))
-                    .base_url(url)
-                    .build();
-                Client::Azure(built.map_err(|source| ProviderError::ClientBuild {
-                    provider: self.name(),
-                    source,
-                })?)
+                // Sondera accepts a bearer token here. Rig defaults to Azure's api-key header.
+                Client::Azure(
+                    OpenAIConfig::with_key(&wire::AZURE, api_key)
+                        .with_base_url(url)
+                        .with_auth(wire::Auth::Bearer)
+                        .client(),
+                )
             }
-            Provider::Ollama => {
-                let built = match base_url {
-                    Some(url) => rig::providers::ollama::Client::builder()
-                        .api_key(Nothing)
-                        .base_url(url)
-                        .build(),
-                    None => rig::providers::ollama::Client::new(Nothing),
-                };
-                Client::Ollama(built.map_err(|source| ProviderError::ClientBuild {
-                    provider: self.name(),
-                    source,
-                })?)
-            }
+            Provider::Ollama => Client::Ollama(configured!(OllamaConfig::new())),
             // Vertex AI takes no credential and no base URL: `rig-vertexai`
             // resolves Application Default Credentials itself and addresses the
             // endpoint by project and location. Both fall back to the
@@ -324,7 +296,7 @@ impl Provider {
             // location further defaults to `global`, so only the project is
             // effectively required.
             Provider::VertexAi => {
-                let mut builder = rig_vertexai::Client::builder();
+                let mut builder = rig_vertexai::VertexAi::builder();
                 if let Some(project) = project {
                     builder = builder.with_project(project);
                 }
@@ -337,25 +309,19 @@ impl Provider {
                         .map_err(|source| ProviderError::VertexClientBuild { source })?,
                 )
             }
-            Provider::Cohere => keyed_with_optional_base_url!(Cohere, rig::providers::cohere),
-            Provider::DeepSeek => keyed_with_optional_base_url!(DeepSeek, rig::providers::deepseek),
-            Provider::Gemini => keyed_with_optional_base_url!(Gemini, rig::providers::gemini),
-            Provider::Groq => keyed_with_optional_base_url!(Groq, rig::providers::groq),
-            Provider::Hyperbolic => {
-                keyed_with_optional_base_url!(Hyperbolic, rig::providers::hyperbolic)
-            }
-            Provider::Moonshot => keyed_with_optional_base_url!(Moonshot, rig::providers::moonshot),
-            Provider::OpenAI => keyed_with_optional_base_url!(OpenAI, rig::providers::openai),
-            Provider::OpenRouter => {
-                keyed_with_optional_base_url!(OpenRouter, rig::providers::openrouter)
-            }
-            Provider::Perplexity => {
-                keyed_with_optional_base_url!(Perplexity, rig::providers::perplexity)
-            }
-            Provider::HuggingFace => keyed!(HuggingFace, rig::providers::huggingface),
-            Provider::Mira => keyed!(Mira, rig::providers::mira),
-            Provider::Together => keyed!(Together, rig::providers::together),
-            Provider::Xai => keyed!(Xai, rig::providers::xai),
+            Provider::Cohere => Client::Cohere(configured!(CohereConfig::new(api_key))),
+            Provider::DeepSeek => Client::DeepSeek(compatible(&wire::DEEPSEEK)),
+            Provider::Gemini => Client::Gemini(configured!(GeminiConfig::new(api_key))),
+            Provider::Groq => Client::Groq(compatible(&wire::GROQ)),
+            Provider::Hyperbolic => Client::Hyperbolic(compatible(&wire::HYPERBOLIC)),
+            Provider::Moonshot => Client::Moonshot(compatible(&wire::MOONSHOT)),
+            Provider::OpenAI => Client::OpenAI(compatible(&wire::OPENAI)),
+            Provider::OpenRouter => Client::OpenRouter(compatible(&wire::OPENROUTER)),
+            Provider::Perplexity => Client::Perplexity(compatible(&wire::PERPLEXITY)),
+            Provider::HuggingFace => Client::HuggingFace(huggingface::new(api_key)),
+            Provider::Mira => Client::Mira(mira::new(api_key)),
+            Provider::Together => Client::Together(together::new(api_key)),
+            Provider::Xai => Client::Xai(xai::new(api_key)),
         };
 
         Ok(client)
@@ -438,13 +404,41 @@ mod tests {
     }
 
     #[test]
+    fn rejects_malformed_api_key_at_construction() {
+        let config = ClientConfig::new("invalid\nkey");
+        assert!(matches!(
+            Provider::OpenAI.client(&config),
+            Err(ProviderError::InvalidApiKey { provider: "openai" })
+        ));
+    }
+
+    #[test]
     fn azure_requires_base_url() {
-        // `Client` intentionally does not implement `Debug`, so match on the
-        // result rather than calling `unwrap_err`.
         assert!(matches!(
             Provider::Azure.client(&ClientConfig::new("key")),
             Err(ProviderError::MissingBaseUrl { .. })
         ));
+    }
+
+    #[test]
+    fn azure_uses_the_configured_endpoint_and_bearer_auth() {
+        let endpoint = "https://example.openai.azure.com";
+        let config = ClientConfig::new("token").base_url(endpoint);
+        let Client::Azure(client) = Provider::Azure.client(&config).unwrap() else {
+            panic!("expected an Azure client");
+        };
+        assert_eq!(client.config().base_url, endpoint);
+        assert_eq!(client.config().auth, wire::Auth::Bearer);
+        assert_eq!(client.config().dialect.name, wire::AZURE.name);
+    }
+
+    #[test]
+    fn endpoint_override_preserves_provider_and_model() {
+        let config = ClientConfig::new("key").base_url("https://example.com/v1");
+        let client = Provider::DeepSeek.client(&config).unwrap();
+        let model = client.completion_model_dyn("deepseek-chat");
+        assert_eq!(model.name(), "deepseek");
+        assert_eq!(model.id(), Some("deepseek-chat"));
     }
 
     // Actually building a Vertex client is not a unit test: it reads ambient
